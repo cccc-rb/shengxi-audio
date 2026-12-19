@@ -12,7 +12,7 @@ self.onmessage=async({data})=>{
    });
   }
   postMessage({progress:100});
-  const out=await generator(data.messages,{do_sample:false,max_new_tokens:360,return_full_text:false});
+  const out=await generator(data.messages,{do_sample:false,max_new_tokens:data.limit||240,return_full_text:false});
   let reply=out[0].generated_text;if(Array.isArray(reply))reply=reply.at(-1).content;
   reply=String(reply).replace(/<think>[\s\S]*?<\/think>/gi,'').trim();
   if(!reply||reply.startsWith('<think>'))throw Error();

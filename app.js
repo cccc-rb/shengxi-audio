@@ -158,7 +158,7 @@ const access=(()=>{
 let worker,agreed=false;
 function localChat(messages,progress){
  return new Promise((resolve,reject)=>{
-  if(!worker)worker=new Worker('./qwen-worker.js',{type:'module'});
+  if(!worker)worker=new Worker('./qwen-worker.js?v=2',{type:'module'});
   let timer=setTimeout(()=>fail('载入超时，请检查模型下载网络。'),360000);
   function fail(message){clearTimeout(timer);worker?.terminate();worker=null;reject(Error(message))}
   worker.onerror=()=>fail('千问加载失败。请使用新版 Edge 或 Chrome 并检查网络。');
@@ -167,8 +167,30 @@ function localChat(messages,progress){
     if(data.progress!==undefined){progress({progress:data.progress});return}
     clearTimeout(timer);resolve(data)
   };
-  worker.postMessage({messages});
+  worker.postMessage({messages,limit:messages.length===1?100:240});
  })
+}
+// Derive durations from the displayed time bounds, not from language-model arithmetic.
+function measured(s){
+ const rows=s.events.map(([a,b],i)=>({a,b,i:i+1,cs:Math.round(100*b)-Math.round(100*a)}));
+ const line=r=>'第 '+r.i+' 段 '+r.a.toFixed(2)+'–'+r.b.toFixed(2)+' 秒，持续 '+(r.cs/100).toFixed(2)+' 秒';
+ const total=rows.reduce((v,r)=>v+r.cs,0);
+ const times=rows.length?'共检出 '+rows.length+' 段，合计 '+(total/100).toFixed(2)+' 秒。\n'+rows.slice(0,30).map(line).join('\n')+(rows.length>30?'\n仅列出前 30 段。':''):'未检出满足门限的口令。';
+ const peaks=s.peaks.length?'检测到 '+s.peaks.join(' Hz、')+' Hz 窄带干扰，已按 Q = 30 陷波。':'未检出强窄带干扰，保留原声。';
+ const stability=s.pole==null?'未应用滤波器。':'单向 IIR 最大极点模为 '+s.pole+(s.pole<1?' < 1，因果实现稳定。':'，请复核极点。');
+ function extreme(longest){
+   if(!rows.length)return times;
+   const size=(longest?Math.max:Math.min)(...rows.map(r=>r.cs));
+   return (longest?'最长':'最短')+'口令'+(rows.filter(r=>r.cs===size).length>1?'（并列）':'')+'\n'+rows.filter(r=>r.cs===size).slice(0,30).map(line).join('\n');
+ }
+ return {times,peaks,stability,extreme,report:[peaks,stability,times].join('\n')};
+}
+async function explain(measurement,prompt,cb){
+ const answer=await localChat([{role:'user',content:prompt+' 用一句简洁的中文解释原理，不给出数字，不虚构测量数据。 /no_think'}],cb);
+ const text=answer.reply.replace(/\*\*/g,'').split(/[。！？]/)[0].trim();
+ // Never mix invented measurements or negative findings into measured data.
+ const valid=text.length>=6&&!/[0-9]|(?:未|没有|无法|不存在).*?(?:检测|干扰|滤波|峰)|不稳定|不执行/.test(text);
+ return {reply:'【浏览器实测】\n'+measurement+(valid?'\n\n【千问解释】\n'+text+'。':'\n\n千问的说明未通过数值核对，以上仅列实测结果。')};
 }
 const defs=[
  ['analyze_spectrum','分析输入音频的 FFT，返回窄带干扰频率。'],
@@ -180,7 +202,23 @@ async function request(path,payload,cb){
  const intro='你是信号与系统课程的语音助教，用简明中文说明结果。只用已提供的测量数据。FFT 寻找窄带干扰，Q=30 的单向 IIR 极点模应小于1，实际采用离线双向滤波，STFT 用 180–800 Hz 能量和 0.01 门限定位口令。未发现窄带峰则不执行陷波。不要编造信噪比和口令内容。';
  if(!agent){
   const {facts,history,q}=JSON.parse(payload);
-  const messages=[{role:'system',content:intro+'当前数据：'+JSON.stringify(facts).slice(0,1100)},
+  if(isLocal){
+   const m=measured(signal);
+   if(/最长|最短|最久/.test(q)&&!/频率|滤波器|窗长/.test(q)){
+    return explain(m.extreme(!q.includes('最短')),'口令时长为什么要用结束时刻减去起始时刻？',cb);
+   }
+   if(/口令|片段|起止|时段|语音段/.test(q)&&/出现|时间|哪|多久|几段|多少|起止|时段|时长/.test(q)){
+    return explain(m.times,'如何通过比较短时能量与门限定位口令的起止时刻？',cb);
+   }
+   if(/滤掉这些频率|干扰频率|哪些干扰/.test(q)&&signal.peaks.length){
+    return explain(m.peaks,'为何用陷波器抑制窄带干扰能保留其他频率的声音？',cb);
+   }
+   if(/判断滤波器是否稳定/.test(q)){
+    return explain(m.stability,'为什么因果系统的极点在单位圆内意味着冲激响应衰减？',cb);
+   }
+  }
+  const context=isLocal?'你是信号与系统助教。仅依据下列实测结果回答问题，使用简洁中文。'+measured(signal).report.slice(0,700):intro+'当前数据：'+JSON.stringify(facts).slice(0,1100);
+  const messages=[{role:'system',content:context},
    ...history.map(m=>({role:m.role,content:m.content.slice(0,260)})),{role:'user',content:q+(isLocal?' /no_think':'')}];
   return isLocal?localChat(messages,cb):{reply:(await access.send({messages})).content}
  }
@@ -202,8 +240,9 @@ async function request(path,payload,cb){
   stage++;cb({tool:name,result});return result
  }
  if(isLocal){
-  const facts=defs.map(t=>run(t.function.name));
-  return localChat([{role:'system',content:intro},{role:'user',content:'根据浏览器已经算好的数据，列出干扰频率、极点模与口令时段：'+JSON.stringify(facts)+' /no_think'}],cb)
+  const [fft,notch,events]=defs.map(t=>run(t.function.name));
+  const values=measured({peaks:fft.suspected_narrowband_interference_hz,pole:notch.max_pole_magnitude,events:events.speech_events_sec});
+  return explain(values.report,peaks.length?'数字陷波器如何抑制特定频率的窄带噪声，同时保留其他频率？':'为什么没有明显的干扰峰时应保留原始音频？',cb)
  }
  for(let i=0;i<5;i++){
    const body={messages};
