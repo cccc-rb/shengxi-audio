@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; media-src blob:; img-src data:; connect-src https://api.lmuai.ai; base-uri 'none'; form-action 'none'">
-<title>声析 · 语音分析工作台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script defer src="app.js?v=2"></script>
+<title>声析 · 语音分析工作台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css?v=3"><script defer src="app.js?v=3"></script>
 </head>
 <body>
 <header><div class="bar">
@@ -56,7 +56,7 @@
 <h3>听懂图上的变化</h3><p>两条波形使用相同刻度。程序对检测到的强窄带干扰进行陷波，用短时能量估计口令区间。点击片段可以单独听降噪后的声音。没有明显干扰峰时，程序会保留原声。课程算法适合工频和哨声，无法消除所有环境噪声。</p>
 <h3>分析和对话</h3>
 <p>示例音频在浏览器内合成。电脑本地执行音频计算，网页不会上传录音。打开页面后无需模型就能试听、比较波形和导出 WAV。</p>
-<p>本地千问首次启用时从 Hugging Face 下载约 620 MB 的模型，需要较多内存和稳定网络。浏览器先执行三项计算，再由千问解释结果。若模型无法下载，音频功能仍然可用。</p>
+<p>本地千问首次启用时从 Hugging Face 下载约 620 MB 的模型。点击「启动智能分析」，千问会逐轮调用频谱、陷波和口令检测工具。展开调用记录可查看模型生成的参数和工具返回值。输入「只分析频谱」可单独测量干扰频率。普通问答使用音频载入时的预览数据。若模型无法下载，音频功能仍然可用。</p>
 <p>GPT-6.3 Astra 使用你自己的灵眸密钥，由模型调用三个计算工具。对话文字与分析数值会送至灵眸，按接口计费。页面不持久保存密钥，仅在你信任的设备上使用。用完后点击清除并刷新。两种对话互相独立。切换录音或刷新会清空对话。</p></dialog>
 <dialog id="unlock"><form method="dialog"><button class="square" aria-label="关闭"><b data-icon="close"></b></button></form>
 <h2>连接 GPT-6.3 Astra</h2><p>请输入你自己的灵眸 API 密钥。请求从当前浏览器直接发往 api.lmuai.ai，按你的额度计费。请在可信电脑上使用，并拒绝浏览器保存密码的提示。</p>

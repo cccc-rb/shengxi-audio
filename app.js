@@ -44,13 +44,13 @@ function spectrum(samples,rate){
  const found=[];for(const [f] of peaks.sort((a,b)=>b[1]-a[1]))if(!found.some(p=>Math.abs(p-f)<30))found.push(f);
  return found.sort((a,b)=>a-b)
 }
-function filter(samples,rate,peaks){
+function filter(samples,rate,peaks,q=30){
  let pole=null;
  if(!peaks.length)return {clean:samples.slice(),pole};
  const n=samples.length,z=new Float64Array(n+18);
  for(let i=0;i<n;i++)z[i+9]=samples[i]/32768;
  for(const hz of peaks){
-   const w=2*Math.PI*hz/rate,g=1/(1+Math.tan(w/60)),a1=-2*g*Math.cos(w),a2=2*g-1;
+   const w=2*Math.PI*hz/rate,g=1/(1+Math.tan(w/(2*q))),a1=-2*g*Math.cos(w),a2=2*g-1;
    pole=Math.max(pole||0,Math.sqrt(a2));
    for(let i=1;i<=9;i++){z[9-i]=2*z[9]-z[9+i];z[n+8+i]=2*z[n+8]-z[n+8-i]}
    for(let pass=0;pass<2;pass++){
@@ -62,7 +62,7 @@ function filter(samples,rate,peaks){
  }
  return {pole:+pole.toFixed(6),clean:Int16Array.from(z.subarray(9,9+n),v=>Math.max(-32768,Math.min(32767,Math.floor(v*32768))))}
 }
-function detect(data,rate){
+function detect(data,rate,threshold=.01){
  const hop=Math.round(.016*rate),size=hop*2,n=2**Math.ceil(Math.log2(size)),energies=[];
  const w=Float64Array.from({length:size},(_,i)=>.5-.5*Math.cos(2*Math.PI*i/size)),x=new Float64Array(n),y=new Float64Array(n);
  let max=0;
@@ -75,7 +75,7 @@ function detect(data,rate){
  }
  const events=[];let a=-1;
  for(let i=0;i<=energies.length;i++){
-  if(energies[i]>.01*(max+1e-12)){if(a<0)a=i;continue}
+  if(energies[i]>threshold*(max+1e-12)){if(a<0)a=i;continue}
   if(a>=0&&(i-1-a)*hop/rate>=.15)events.push([+(a*hop/rate).toFixed(2),+(Math.min((i-1)*hop,data.length)/rate).toFixed(2)]);
   a=-1
  }return events
@@ -156,18 +156,18 @@ const access=(()=>{
  }
 })();
 let worker,agreed=false;
-function localChat(messages,progress){
+function localChat(messages,progress,options={}){
  return new Promise((resolve,reject)=>{
-  if(!worker)worker=new Worker('./qwen-worker.js?v=2',{type:'module'});
+  if(!worker)worker=new Worker('./qwen-worker.js?v=3',{type:'module'});
   let timer=setTimeout(()=>fail('载入超时，请检查模型下载网络。'),360000);
   function fail(message){clearTimeout(timer);worker?.terminate();worker=null;reject(Error(message))}
   worker.onerror=()=>fail('千问加载失败。请使用新版 Edge 或 Chrome 并检查网络。');
   worker.onmessage=({data})=>{
     if(data.error)return fail(data.error);
-    if(data.progress!==undefined){progress({progress:data.progress});return}
+    if(data.progress!==undefined){progress(data);return}
     clearTimeout(timer);resolve(data)
   };
-  worker.postMessage({messages,limit:messages.length===1?100:240});
+  worker.postMessage({messages,limit:messages.length===1?100:240,...options});
  })
 }
 // Derive durations from the displayed time bounds, not from language-model arithmetic.
@@ -187,9 +187,12 @@ function measured(s){
 }
 async function explain(measurement,prompt,cb){
  const answer=await localChat([{role:'user',content:prompt+' 用一句简洁的中文解释原理，不给出数字，不虚构测量数据。 /no_think'}],cb);
+ return withExplanation(measurement,answer);
+}
+function withExplanation(measurement,answer){
  const text=answer.reply.replace(/\*\*/g,'').split(/[。！？]/)[0].trim();
  // Never mix invented measurements or negative findings into measured data.
- const valid=text.length>=6&&!/[0-9]|(?:未|没有|无法|不存在).*?(?:检测|干扰|滤波|峰)|不稳定|不执行/.test(text);
+ const valid=text.length>=6&&/[\u4e00-\u9fff]/.test(text)&&!/[0-9<>{}]|(?:未|没有|无法|不存在).*?(?:检测|干扰|滤波|峰)|不稳定|不执行/.test(text);
  return {reply:'【浏览器实测】\n'+measurement+(valid?'\n\n【千问解释】\n'+text+'。':'\n\n千问的说明未通过数值核对，以上仅列实测结果。')};
 }
 const defs=[
@@ -197,10 +200,65 @@ const defs=[
  ['notch_filter','使用上一步检测的全部干扰频率，执行 Q=30 的 IIR 陷波并验证稳定性。'],
  ['detect_events','在滤波后音频上以 0.01 为门限检测 STFT 口令时段。']
 ].map(([name,description])=>({type:'function',function:{name,description,parameters:{type:'object',properties:{},additionalProperties:false}}}));
+// Use the same course parameters as the waveform preview. Omitted values use the schema defaults.
+const qwenTools=defs.map(({type,function:f})=>{
+ const properties=f.name==='notch_filter'?{q:{type:'number',enum:[30],default:30}}:
+   f.name==='detect_events'?{threshold:{type:'number',enum:[.01],default:.01}}:{};
+ return {type,function:{...f,parameters:{...f.parameters,properties}}};
+});
+function parseTool(raw,tools){
+ let call;
+ try{call=JSON.parse(raw)}catch{throw Error('请只返回一个包含 name 和 arguments 的 JSON 对象。')}
+ const tool=tools.find(t=>t.function.name===call?.name);
+ if(!tool)throw Error('请从可用工具中选择函数，不能重复调用。');
+ const args=call.arguments,props=tool.function.parameters.properties;
+ if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(call).some(k=>k!=='name'&&k!=='arguments')||
+   Object.keys(args).some(k=>!Object.hasOwn(props,k)||!props[k].enum.includes(args[k])))
+    throw Error('参数不符合函数定义。可使用空对象 {} 接受默认值。');
+ return call;
+}
+function showTrace(trace){
+ const box=create('details','toolTrace');
+ box.append(create('summary','','查看千问调用记录 · '+trace.length+' 轮'));
+ for(const {round,raw,result} of trace){
+  box.append(create('strong','','第 '+round+' 轮 · '+(result.error?'已拒绝':'已执行')),
+    create('pre','','千问生成\n'+raw+'\n\n返回千问\n'+JSON.stringify(result,null,2)));
+ }
+ return box;
+}
+async function qwenAgent(run,cb,onlySpectrum){
+ const task=onlySpectrum?'只分析当前录音的频谱，找出干扰频率。':'先分析频谱，再对检测出的频率做陷波，最后从滤波结果检测口令。';
+ const messages=[{role:'system',content:'你是信号与系统助教。按任务顺序每轮只调用一个工具，等待返回。录音由工具自动读取，无需传入文件名。'},
+  {role:'user',content:task}];
+ let tools=qwenTools,round=0,completed=0;
+ const goal=onlySpectrum?1:3;
+ while(completed<goal&&round<goal+3){
+  round++;
+  const {reply:raw}=await localChat(messages,cb,{tools,limit:46,phase:'千问正在选择工具 · 第 '+round+' 轮'});
+  let call,result;
+  try{call=parseTool(raw,tools)}catch(e){result={error:e.message}}
+  if(call)result=run(call.name,call.arguments);
+  cb({trace:{round,raw,result}});
+  if(!result.error){
+   completed++;tools=tools.filter(t=>t.function.name!==call.name);
+  }
+  messages.push({role:'assistant',content:'<tool_call>\n'+raw.replace(/[<>]/g,'')+'\n</tool_call>'},
+    {role:'tool',content:JSON.stringify(result),instruction:completed<goal?'\n请继续调用下一个所需工具。':''});
+ }
+ if(completed!==goal)throw Error('千问未完成有效调用，请展开记录查看原因并重试。');
+ messages[0].content='你是信号与系统助教。所有工具已执行完毕，请根据结果用中文回答。';
+ return async (measurement,question)=>{
+  messages.at(-1).instruction='\n'+question+'只用一句简短中文解释原理，不列数字，不再调用工具。';
+  const answer=await localChat(messages,cb,{tools:[],finish:true,limit:90,phase:'千问正在解读工具返回值'});
+  return withExplanation(measurement,answer);
+ };
+}
 async function request(path,payload,cb){
  const isLocal=path.endsWith('qwen'),agent=path.startsWith('agent');
  const intro='你是信号与系统课程的语音助教，用简明中文说明结果。只用已提供的测量数据。FFT 寻找窄带干扰，Q=30 的单向 IIR 极点模应小于1，实际采用离线双向滤波，STFT 用 180–800 Hz 能量和 0.01 门限定位口令。未发现窄带峰则不执行陷波。不要编造信噪比和口令内容。';
- if(!agent){
+ const question=!agent&&isLocal?JSON.parse(payload).q:'';
+ const onlySpectrum=/^(?:请|帮我|请帮我)?只(?:分析|看|查|检测)(?:一下)?(?:频谱|干扰频率)/.test(question);
+ if(!agent&&!onlySpectrum&&!/^(?:请|帮我|请帮我)?(?:启动智能分析|完整分析|重新分析|分析当前录音|分析这段音频)/.test(question)){
   const {facts,history,q}=JSON.parse(payload);
   if(isLocal){
    const m=measured(signal);
@@ -224,25 +282,26 @@ async function request(path,payload,cb){
  }
  const messages=[{role:'system',content:intro+'依次调用三个工具，每次调用一个，完成后分三行报告干扰、稳定性与时间区间。'},
                  {role:'user',content:'请对当前音频进行频谱分析、降噪和口令定位。'}];
- let stage=0,peaks,filtered;
- function run(name){
+ let stage=0,peaks,filtered,events;
+ function run(name,args={}){
   if(name!==defs[stage]?.function.name)return {error:'请先调用 '+(defs[stage]?.function.name||'已完成')};
   const rate=signal.rate;let result;
   if(stage===0){
     peaks=spectrum(tracks[0],rate);
     result={suspected_narrowband_interference_hz:peaks,sample_rate_hz:rate,duration_sec:signal.seconds}
   }else if(stage===1){
-    filtered=filter(tracks[0],rate,peaks);
-    result={removed_frequencies_hz:peaks,max_pole_magnitude:filtered.pole}
+    filtered=filter(tracks[0],rate,peaks,args.q);
+    result={removed_frequencies_hz:peaks,max_pole_magnitude:filtered.pole,q:args.q??30}
   }else{
-    const events=detect(filtered.clean,rate);result={detected_event_count:events.length,speech_events_sec:events.slice(0,30)}
+    events=detect(filtered.clean,rate,args.threshold);result={threshold:args.threshold??.01,detected_event_count:events.length,speech_events_sec:events.slice(0,30)}
   }
   stage++;cb({tool:name,result});return result
  }
  if(isLocal){
-  const [fft,notch,events]=defs.map(t=>run(t.function.name));
-  const values=measured({peaks:fft.suspected_narrowband_interference_hz,pole:notch.max_pole_magnitude,events:events.speech_events_sec});
-  return explain(values.report,peaks.length?'数字陷波器如何抑制特定频率的窄带噪声，同时保留其他频率？':'为什么没有明显的干扰峰时应保留原始音频？',cb)
+  const finish=await qwenAgent(run,cb,onlySpectrum);
+  if(onlySpectrum)return finish(peaks.length?'疑似窄带干扰为 '+peaks.join(' Hz、')+' Hz。':'未检出强窄带干扰。','频谱中的尖峰代表什么？');
+  const values=measured({peaks,pole:filtered.pole,events});
+  return finish(values.report,peaks.length?'陷波器如何抑制窄带干扰？':'为何没有干扰峰时应保留原声？')
  }
  for(let i=0;i<5;i++){
    const body={messages};
@@ -338,15 +397,15 @@ function bubble(item){
  const author=create('div','speaker');author.innerHTML='<span class="avatar"><b data-icon="spark">'+icon('spark')+'</b></span>'+models[model];block.append(author);
  for(const label of item.tools||[])block.append(create('span','tool',label))
  }
- const txt=create('div',item.role==='assistant'?'bubble':'',item.content);block.append(txt);messages.append(block);messages.scrollTop=messages.scrollHeight;return txt
+ const txt=create('div',item.role==='assistant'?'bubble':'',item.content);block.append(txt);if(item.trace)block.append(showTrace(item.trace));messages.append(block);messages.scrollTop=messages.scrollHeight;return txt
 }
 function renderChat(){
  messages.replaceChildren();const hist=historyByModel[model];
  all('[data-model]').forEach(el=>{el.classList.toggle('active',el.dataset.model===model);el.setAttribute('aria-pressed',el.dataset.model===model)});
- $('#auth').hidden=model!=='gpt';$('#modelNote').textContent=model==='qwen'?'Qwen3 · 浏览器推理，首次使用需下载约 620 MB':'灵眸 API · 发送对话与计算结果，按用量计费';
+ $('#auth').hidden=model!=='gpt';$('#modelNote').textContent=model==='qwen'?'Qwen3 · 本地工具调用，首次下载约 620 MB':'灵眸 API · 发送对话与计算结果，按用量计费';
  if(!hist.length){
  const welcome=create('div','message');const text=signal?.peaks.length?'已检测到 '+signal.peaks.join(' Hz、')+' Hz 的窄带干扰。':'当前未检测到强窄带干扰。';
- welcome.append(create('div','bubble',text+'可以先试听两条音轨，或让我解释这次处理。'));
+ welcome.append(create('div','bubble','预览结果 · '+text+(model==='qwen'?'点击「启动智能分析」查看千问逐轮调用工具的过程，也可以输入「只分析频谱」。':'可以先试听两条音轨，或让我解释这次处理。')));
  const prompts=create('div','prompts');['为什么要滤掉这些频率？','怎样判断滤波器是否稳定？','口令出现在哪些时段？'].forEach((p,i)=>{const q=create('button','',!signal?.peaks.length&&!i?'为什么降噪前后听起来一样？':p);const k=create('b');k.dataset.icon='up';k.innerHTML=icon('up');q.prepend(k);q.onclick=()=>ask(false,q.textContent);prompts.append(q)});
  welcome.append(prompts);messages.append(welcome)
  }else hist.forEach(bubble);messages.scrollTop=messages.scrollHeight
@@ -371,7 +430,8 @@ async function ask(agent=false,q=''){
  const tick=()=>txt.textContent=action+' · '+Math.floor((Date.now()-start)/1000)+' 秒';tick();const id=setInterval(tick,1000);
  try{
  const r=await request((agent?'agent/':'chat/')+model,payload,o=>{
- if(o.progress!==undefined){action=o.progress<100?"正在加载千问 "+o.progress+"%":"千问正在生成回答";tick()}
+ if(o.progress!==undefined){action=o.progress<100?"正在加载千问 "+o.progress+"%":o.phase||"千问正在生成回答";tick()}
+ if(o.trace){(answer.trace??=[]).push(o.trace)}
  if(o.tool){const t=o.result;let line;
  if(o.tool==='analyze_spectrum')line='FFT 频谱分析　'+(t.suspected_narrowband_interference_hz.join(' / ')||'未检出')+(t.suspected_narrowband_interference_hz.length?' Hz':'');
  else if(o.tool==='notch_filter')line='IIR 陷波　'+(t.max_pole_magnitude?'Q = 30　最大极点模 '+t.max_pole_magnitude:'无须滤波');
@@ -380,7 +440,7 @@ async function ask(agent=false,q=''){
  }});
  if(!r.reply)throw Error('未生成完整报告，请重试。');answer.content=r.reply.replace(/\*\*/g,'')
  }catch(e){answer.content='未完成。'+e.message;answer.error=true}
- finally{clearInterval(id);txt.classList.remove('thinking');txt.textContent=answer.content;history.push(answer);messages.scrollTop=messages.scrollHeight;lock(false)}
+ finally{clearInterval(id);txt.classList.remove('thinking');txt.textContent=answer.content;if(answer.trace)txt.after(showTrace(answer.trace));history.push(answer);messages.scrollTop=messages.scrollHeight;lock(false)}
 }
 $('#analyse').onclick=()=>ask(true);$('#question').oninput=()=>lock(busy);$('#send').onclick=()=>ask();$('#question').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();ask()}};
 $('#help').onclick=()=>$('#dialog').showModal();
