@@ -158,7 +158,7 @@ const access=(()=>{
 let worker,agreed=false;
 function localChat(messages,progress,options={}){
  return new Promise((resolve,reject)=>{
-  if(!worker)worker=new Worker('./qwen-worker.js?v=3',{type:'module'});
+  if(!worker)worker=new Worker('./qwen-worker.js?v=4',{type:'module'});
   let timer=setTimeout(()=>fail('载入超时，请检查模型下载网络。'),360000);
   function fail(message){clearTimeout(timer);worker?.terminate();worker=null;reject(Error(message))}
   worker.onerror=()=>fail('千问加载失败。请使用新版 Edge 或 Chrome 并检查网络。');
@@ -231,25 +231,32 @@ async function qwenAgent(run,cb,onlySpectrum){
  const messages=[{role:'system',content:'你是信号与系统助教。按任务顺序每轮只调用一个工具，等待返回。录音由工具自动读取，无需传入文件名。'},
   {role:'user',content:task}];
  let tools=qwenTools,round=0,completed=0;
+ const results=[];
  const goal=onlySpectrum?1:3;
  while(completed<goal&&round<goal+3){
   round++;
-  const {reply:raw}=await localChat(messages,cb,{tools,limit:46,phase:'千问正在选择工具 · 第 '+round+' 轮'});
+  // Bound the WASM prompt size. Retain the latest call and result plus the task.
+  const {reply:raw}=await localChat(messages,cb,{tools,limit:38,phase:'千问正在选择工具 · 第 '+round+' 轮'});
   let call,result;
   try{call=parseTool(raw,tools)}catch(e){result={error:e.message}}
   if(call)result=run(call.name,call.arguments);
   cb({trace:{round,raw,result}});
   if(!result.error){
+   results.push(result);
    completed++;tools=tools.filter(t=>t.function.name!==call.name);
   }
+  messages.length=2;
   messages.push({role:'assistant',content:'<tool_call>\n'+raw.replace(/[<>]/g,'')+'\n</tool_call>'},
-    {role:'tool',content:JSON.stringify(result),instruction:completed<goal?'\n请继续调用下一个所需工具。':''});
+    {role:'tool',content:JSON.stringify(result),instruction:'\n'+['请分析频谱。','频谱已测好，请执行陷波。只需传 q。','已完成滤波，请检测口令。只需传 threshold。',''][completed]});
  }
  if(completed!==goal)throw Error('千问未完成有效调用，请展开记录查看原因并重试。');
  messages[0].content='你是信号与系统助教。所有工具已执行完毕，请根据结果用中文回答。';
  return async (measurement,question)=>{
+  const summary=results.map(r=>r.speech_events_sec?{...r,speech_events_sec:r.speech_events_sec.slice(0,5)}:r);
+  messages[1].content='工具结果（最多展示前五段）'+JSON.stringify(summary.slice(0,-1));
+  messages.at(-1).content=JSON.stringify(summary.at(-1));
   messages.at(-1).instruction='\n'+question+'只用一句简短中文解释原理，不列数字，不再调用工具。';
-  const answer=await localChat(messages,cb,{tools:[],finish:true,limit:90,phase:'千问正在解读工具返回值'});
+  const answer=await localChat(messages,cb,{tools:[],finish:true,limit:66,phase:'千问正在解读工具返回值'});
   return withExplanation(measurement,answer);
  };
 }
@@ -431,7 +438,12 @@ async function ask(agent=false,q=''){
  try{
  const r=await request((agent?'agent/':'chat/')+model,payload,o=>{
  if(o.progress!==undefined){action=o.progress<100?"正在加载千问 "+o.progress+"%":o.phase||"千问正在生成回答";tick()}
- if(o.trace){(answer.trace??=[]).push(o.trace)}
+ if(o.trace){
+  (answer.trace??=[]).push(o.trace);
+  const prev=txt.nextElementSibling,box=showTrace(answer.trace);
+  if(prev){box.open=prev.open;prev.replaceWith(box)}else txt.after(box);
+  if(!box.open)messages.scrollTop=messages.scrollHeight
+ }
  if(o.tool){const t=o.result;let line;
  if(o.tool==='analyze_spectrum')line='FFT 频谱分析　'+(t.suspected_narrowband_interference_hz.join(' / ')||'未检出')+(t.suspected_narrowband_interference_hz.length?' Hz':'');
  else if(o.tool==='notch_filter')line='IIR 陷波　'+(t.max_pole_magnitude?'Q = 30　最大极点模 '+t.max_pole_magnitude:'无须滤波');
@@ -440,7 +452,7 @@ async function ask(agent=false,q=''){
  }});
  if(!r.reply)throw Error('未生成完整报告，请重试。');answer.content=r.reply.replace(/\*\*/g,'')
  }catch(e){answer.content='未完成。'+e.message;answer.error=true}
- finally{clearInterval(id);txt.classList.remove('thinking');txt.textContent=answer.content;if(answer.trace)txt.after(showTrace(answer.trace));history.push(answer);messages.scrollTop=messages.scrollHeight;lock(false)}
+ finally{clearInterval(id);txt.classList.remove('thinking');txt.textContent=answer.content;history.push(answer);messages.scrollTop=messages.scrollHeight;lock(false)}
 }
 $('#analyse').onclick=()=>ask(true);$('#question').oninput=()=>lock(busy);$('#send').onclick=()=>ask();$('#question').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();ask()}};
 $('#help').onclick=()=>$('#dialog').showModal();
