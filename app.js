@@ -189,11 +189,13 @@ async function explain(measurement,prompt,cb){
  const answer=await localChat([{role:'user',content:prompt+' 用一句简洁的中文解释原理，不给出数字，不虚构测量数据。 /no_think'}],cb);
  return withExplanation(measurement,answer);
 }
-function withExplanation(measurement,answer){
+function withExplanation(measurement,answer,principle=''){
  const text=answer.reply.replace(/\*\*/g,'').split(/[。！？]/)[0].trim();
  // Never mix invented measurements or negative findings into measured data.
  const valid=text.length>=6&&/[\u4e00-\u9fff]/.test(text)&&!/[0-9<>{}]|(?:未|没有|无法|不存在).*?(?:检测|干扰|滤波|峰)|不稳定|不执行/.test(text);
- return {reply:'【浏览器实测】\n'+measurement+(valid?'\n\n【千问解释】\n'+text+'。':'\n\n千问的说明未通过数值核对，以上仅列实测结果。')};
+ const grounded=!principle||(/陷波/.test(text)&&/衰减|减弱|削弱|抑制|滤除|降低/.test(text)&&/干扰|噪声|特定频率|目标频率/.test(text)&&!/阈值|门限|检测器|低通|高通|带通|放大|增强|去除.*语音/.test(text));
+ const note=valid&&grounded?'【千问解释】\n'+text+'。':principle?'【课程原理】\n'+principle:'千问的说明未通过核对，以上仅列实测结果。';
+ return {reply:'【浏览器实测】\n'+measurement+'\n\n'+note};
 }
 const defs=[
  ['analyze_spectrum','分析输入音频的 FFT，返回窄带干扰频率。'],
@@ -251,13 +253,13 @@ async function qwenAgent(run,cb,onlySpectrum){
  }
  if(completed!==goal)throw Error('千问未完成有效调用，请展开记录查看原因并重试。');
  messages[0].content='你是信号与系统助教。所有工具已执行完毕，请根据结果用中文回答。';
- return async (measurement,question)=>{
+ return async (measurement,question,principle='')=>{
   const summary=results.map(r=>r.speech_events_sec?{...r,speech_events_sec:r.speech_events_sec.slice(0,5)}:r);
   messages[1].content='工具结果（最多展示前五段）'+JSON.stringify(summary.slice(0,-1));
   messages.at(-1).content=JSON.stringify(summary.at(-1));
-  messages.at(-1).instruction='\n'+question+'只用一句简短中文解释原理，不列数字，不再调用工具。';
+  messages.at(-1).instruction='\n'+(principle?'请用自己的话复述这条课程原理：'+principle:question)+'只用一句简短中文解释原理，不列数字，不再调用工具。';
   const answer=await localChat(messages,cb,{tools:[],finish:true,limit:66,phase:'千问正在解读工具返回值'});
-  return withExplanation(measurement,answer);
+  return withExplanation(measurement,answer,principle);
  };
 }
 async function request(path,payload,cb){
@@ -308,7 +310,7 @@ async function request(path,payload,cb){
   const finish=await qwenAgent(run,cb,onlySpectrum);
   if(onlySpectrum)return finish(peaks.length?'疑似窄带干扰为 '+peaks.join(' Hz、')+' Hz。':'未检出强窄带干扰。','频谱中的尖峰代表什么？');
   const values=measured({peaks,pole:filtered.pole,events});
-  return finish(values.report,peaks.length?'陷波器如何抑制窄带干扰？':'为何没有干扰峰时应保留原声？')
+  return finish(values.report,'为何没有干扰峰时应保留原声？',peaks.length?'陷波器使干扰频率附近的信号大幅衰减，同时尽量保留其他频率的声音。':'')
  }
  for(let i=0;i<5;i++){
    const body={messages};
